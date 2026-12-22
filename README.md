@@ -2,7 +2,10 @@
 
 Upload PDFs / text / markdown, then ask questions and get **grounded answers with citations**.
 Built with FastAPI, LangChain (LCEL), HuggingFace embeddings, Chroma, and a pluggable LLM
-(Ollama local, HuggingFace Inference, or Anthropic).
+(Ollama local, HuggingFace Inference, or Anthropic). Includes a browser chat UI, a REST API with
+Swagger docs, tests, an evaluation harness, Docker and CI.
+
+**More docs:** [Project guide — what & why](docs/PROJECT_GUIDE.md) · [Code flow walkthrough](docs/CODE_FLOW.md)
 
 ## Table of contents
 1. [How it works (code flow)](#1-how-it-works-code-flow)
@@ -64,8 +67,9 @@ client ─► api.ask()
                  └─ to_sources()       build citation list (source, page, 200-char snippet)
             ◄─ {"answer": "... [1]", "sources": [...], "latency_ms": 840}
 ```
-`/ask/stream` runs the same steps but streams tokens as Server-Sent Events
-(`data: <token>` … then `event: done`).
+`/ask/stream` runs the same steps but streams Server-Sent Events with JSON payloads:
+`event: sources` (once), `event: token` (many), `event: error` (if generation fails), then
+`event: done`. The browser UI at `/` uses this endpoint.
 
 ### Every request
 A middleware adds/propagates an `x-request-id` header and logs method, path, status and latency.
@@ -80,9 +84,11 @@ src/docmind/
   providers.py   Factories: build_llm / build_embeddings / build_vectorstore
   ingest.py      load_file, split_documents, chunk_ids
   rag.py         RAGService: ingest, retrieve, ask, astream + the prompt
-  api.py         FastAPI app: /health, /documents, /ask, /ask/stream
+  api.py         FastAPI app: /, /health, /documents, /ask, /ask/stream
+  static/index.html   Browser chat UI (upload, streaming answers, source citations)
 tests/           pytest suite using fakes (no network / GPU)
 eval/            run_eval.py + dataset.jsonl + sample_handbook.md (quality gate)
+docs/            PROJECT_GUIDE.md (what & why), CODE_FLOW.md (code walkthrough)
 Dockerfile, docker-compose.yml, .github/workflows/ci.yml, .env.example
 ```
 
@@ -136,9 +142,12 @@ The defaults work out of the box with Ollama. To use another provider, edit `.en
 ```bash
 .venv/bin/uvicorn docmind.api:app_factory --factory --reload
 ```
-- API: http://localhost:8000
-- Interactive Swagger docs: http://localhost:8000/docs
-- Health check: `curl localhost:8000/health` → `{"status":"ok",...}`
+- **Chat UI (browser): http://127.0.0.1:8000/** — drag in a document, then ask questions
+- Interactive Swagger docs: http://127.0.0.1:8000/docs
+- Health check: `curl http://127.0.0.1:8000/health` → `{"status":"ok",...}`
+
+> Use `127.0.0.1` rather than `localhost`: on some machines `localhost` resolves to IPv6 first
+> and can hit a different listener (see [Troubleshooting](#9-troubleshooting)).
 
 > **First start is slow**: the embedding model (`all-MiniLM-L6-v2`, ~90 MB) is downloaded
 > and cached. Later starts are fast. Indexed data persists in `./data/chroma`.
@@ -151,13 +160,13 @@ Stop with `Ctrl+C`.
 
 **1. Upload a document** (a sample is included)
 ```bash
-curl -F file=@eval/sample_handbook.md localhost:8000/documents
+curl -F file=@eval/sample_handbook.md http://127.0.0.1:8000/documents
 # {"filename":"sample_handbook.md","chunks_indexed":N}
 ```
 
 **2. Ask a question**
 ```bash
-curl -s localhost:8000/ask -H 'content-type: application/json' \
+curl -s http://127.0.0.1:8000/ask -H 'content-type: application/json' \
   -d '{"question":"What is the default chunk size?"}'
 ```
 Response:
@@ -171,7 +180,7 @@ Response:
 
 **3. Stream the answer (SSE)**
 ```bash
-curl -N localhost:8000/ask/stream -H 'content-type: application/json' \
+curl -N http://127.0.0.1:8000/ask/stream -H 'content-type: application/json' \
   -d '{"question":"How do clients authenticate with the API?"}'
 ```
 
@@ -190,7 +199,7 @@ All settings are env vars with the prefix `DOCMIND_` (or put them in `.env`).
 | `DOCMIND_LLM_PROVIDER` | `ollama` | `ollama` \| `huggingface` \| `anthropic` |
 | `DOCMIND_LLM_MODEL` | `llama3.2` | Model name / repo id for the chosen provider |
 | `DOCMIND_LLM_TEMPERATURE` | `0.0` | Sampling temperature |
-| `DOCMIND_OLLAMA_BASE_URL` | `http://localhost:11434` | Where Ollama is running |
+| `DOCMIND_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Where Ollama is running |
 | `DOCMIND_HF_API_TOKEN` | – | Needed for `huggingface` |
 | `DOCMIND_ANTHROPIC_API_KEY` | – | Needed for `anthropic` |
 | `DOCMIND_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | HF embedding model |
@@ -229,11 +238,12 @@ The eval indexes `eval/sample_handbook.md` in memory, runs every question in
 cp .env.example .env            # required: compose reads this file
 docker compose up --build
 ```
-- API at http://localhost:8000; data and model cache live in named volumes.
+- API at http://127.0.0.1:8000; data and model cache live in named volumes.
 - Compose points the app at **Ollama running on your host**
   (`http://host.docker.internal:11434`), so start Ollama on the host first.
 - Using Anthropic/HF instead? Set the provider and key in `.env` — no Ollama needed.
   (Anthropic needs the extra installed; add `anthropic` to the Dockerfile's `pip install .[anthropic]`.)
+- The image is large (several GB) because `sentence-transformers` pulls in PyTorch.
 
 ---
 
@@ -241,7 +251,9 @@ docker compose up --build
 
 | Symptom | Fix |
 |---|---|
-| `Connection refused` to `localhost:11434` | Ollama isn't running: `ollama serve`, and check `ollama list` shows your model |
+| `Connection refused` to port 11434 | Ollama isn't running: `ollama serve`, and check `ollama list` shows your model |
+| `/ask` returns 500 / "Empty reply from server" while Ollama is running | `localhost` resolved to IPv6 (`::1`) and something dropped the connection. Set `DOCMIND_OLLAMA_BASE_URL=http://127.0.0.1:11434` |
+| Sources show unrelated documents | Retrieval returns the top-k chunks even if only loosely related, and old uploads stay indexed. Stop the server, delete `./data/chroma`, and re-upload only what you need |
 | `model 'llama3.2' not found` | `ollama pull llama3.2` (or match `DOCMIND_LLM_MODEL` to a pulled model) |
 | `ModuleNotFoundError: langchain_anthropic` | `uv pip install -e ".[anthropic]"` |
 | `401 Invalid or missing X-API-Key` | Send the header matching `DOCMIND_API_KEY`, or unset it |
