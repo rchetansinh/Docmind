@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DocMind</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#272b36; --text:#e6e8ee; --muted:#8b91a1; --accent:#6ea8fe; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f6f7f9; --panel:#fff; --line:#e1e4ea; --text:#1b1e26; --muted:#667085; --accent:#2563eb; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui,sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; }
+  aside { width:300px; padding:20px; border-right:1px solid var(--line); background:var(--panel); display:flex; flex-direction:column; gap:12px; overflow:auto; }
+  h1 { margin:0; font-size:20px; } h2 { margin:8px 0 0; font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); }
+  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #chat { flex:1; overflow:auto; padding:24px; display:flex; flex-direction:column; gap:16px; }
+  .msg { max-width:760px; padding:12px 16px; border-radius:12px; white-space:pre-wrap; word-wrap:break-word; }
+  .user { align-self:flex-end; background:var(--accent); color:#fff; }
+  .bot { align-self:flex-start; background:var(--panel); border:1px solid var(--line); }
+  .bot.err { border-color:#e5484d; color:#e5484d; }
+  .src { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); font-size:13px; color:var(--muted); white-space:normal; }
+  .src details { margin:4px 0; } .src summary { cursor:pointer; color:var(--text); }
+  .src p { margin:6px 0 0 14px; }
+  form { display:flex; gap:8px; padding:16px 24px; border-top:1px solid var(--line); background:var(--panel); }
+  input[type=text], input[type=password] { flex:1; padding:10px 12px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--text); font:inherit; width:100%; }
+  button, label.btn { padding:10px 16px; border-radius:8px; border:0; background:var(--accent); color:#fff; font:inherit; cursor:pointer; text-align:center; }
+  button:disabled { opacity:.5; cursor:default; }
+  #drop { border:2px dashed var(--line); border-radius:10px; padding:18px; text-align:center; color:var(--muted); font-size:13px; }
+  #drop.over { border-color:var(--accent); color:var(--text); }
+  #files { list-style:none; margin:0; padding:0; font-size:13px; } #files li { padding:3px 0; }
+  .ok { color:#30a46c; } .bad { color:#e5484d; }
+  .hint { color:var(--muted); font-size:13px; text-align:center; margin:auto; }
+  @media (max-width:720px) { aside { display:none; } }
+</style>
+</head>
+<body>
+<aside>
+  <h1>DocMind</h1>
+  <div style="color:var(--muted);font-size:13px">Ask questions about your documents. Answers are grounded in them, with citations.</div>
+  <h2>Documents</h2>
+  <div id="drop">Drop PDF / TXT / MD here<br>or <label class="btn" style="padding:4px 10px;display:inline-block;margin-top:6px">browse<input id="file" type="file" accept=".pdf,.txt,.md" multiple hidden></label></div>
+  <ul id="files"></ul>
+  <h2>API key (if enabled)</h2>
+  <input id="key" type="password" placeholder="X-API-Key" autocomplete="off">
+</aside>
+<main>
+  <div id="chat"><div class="hint">Upload a document, then ask a question.</div></div>
+  <form id="form">
+    <input id="q" type="text" placeholder="Ask a question about your documents…" autocomplete="off" required minlength="3">
+    <button id="send">Ask</button>
+  </form>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const chat = $("chat"), keyInput = $("key");
+keyInput.value = sessionStorage.getItem("dm_key") || "";
+keyInput.oninput = () => sessionStorage.setItem("dm_key", keyInput.value);
+const headers = (extra = {}) => ({ ...(keyInput.value ? {"X-API-Key": keyInput.value} : {}), ...extra });
+
+function add(cls, text) {
+  chat.querySelector(".hint")?.remove();
+  const d = document.createElement("div");
+  d.className = "msg " + cls; d.textContent = text;
+  chat.appendChild(d); chat.scrollTop = chat.scrollHeight; return d;
+}
+
+// ---- upload ----
+async function upload(file) {
+  const li = document.createElement("li"); li.textContent = `⏳ ${file.name}`; $("files").appendChild(li);
+  const fd = new FormData(); fd.append("file", file);
+  try {
+    const r = await fetch("/documents", { method: "POST", headers: headers(), body: fd });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || r.statusText);
+    li.innerHTML = `<span class="ok">✓</span> `; li.append(`${j.filename} (${j.chunks_indexed} chunks)`);
+  } catch (e) { li.innerHTML = `<span class="bad">✗</span> `; li.append(`${file.name}: ${e.message}`); }
+}
+$("file").onchange = e => [...e.target.files].forEach(upload);
+const drop = $("drop");
+["dragover","dragenter"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave","drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => [...e.dataTransfer.files].forEach(upload));
+
+// ---- ask (streaming SSE over fetch) ----
+function renderSources(box, sources) {
+  if (!sources.length) return;
+  const s = document.createElement("div"); s.className = "src";
+  s.append("Sources");
+  sources.forEach(x => {
+    const det = document.createElement("details");
+    const sum = document.createElement("summary"); sum.textContent = `[${x.index}] ${x.source}${x.page ? ", p." + x.page : ""}`;
+    const p = document.createElement("p"); p.textContent = x.snippet;
+    det.append(sum, p); s.append(det);
+  });
+  box.append(s);
+}
+
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  const question = $("q").value.trim(); if (question.length < 3) return;
+  $("q").value = ""; $("send").disabled = true;
+  add("user", question);
+  const bot = add("bot", "…"); let text = "", started = false, sources = [];
+  try {
+    const r = await fetch("/ask/stream", { method: "POST", headers: headers({"Content-Type":"application/json"}), body: JSON.stringify({question}) });
+    if (!r.ok) throw new Error(r.status === 401 ? "Invalid or missing API key" : (await r.json().catch(() => ({}))).detail || r.statusText);
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const raw = buf.slice(0, i); buf = buf.slice(i + 2);
+        const ev = /^event: (.*)$/m.exec(raw)?.[1], data = /^data: (.*)$/m.exec(raw)?.[1];
+        if (!ev || data === "[DONE]") continue;
+        const payload = JSON.parse(data);
+        if (ev === "sources") sources = payload;
+        else if (ev === "token") { text += payload; bot.textContent = text; started = true; }
+        else if (ev === "error") { bot.classList.add("err"); bot.textContent = payload; started = true; }
+        chat.scrollTop = chat.scrollHeight;
+      }
+    }
+    if (!started) bot.textContent = "(no answer)";
+    renderSources(bot, sources);
+  } catch (err) { bot.classList.add("err"); bot.textContent = err.message; }
+  $("send").disabled = false; $("q").focus(); chat.scrollTop = chat.scrollHeight;
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+{"question": "What is the default chunk size?", "expected_source": "sample_handbook.md", "expected_keywords": ["800"]}
+{"question": "How do clients authenticate with the API?", "expected_source": "sample_handbook.md", "expected_keywords": ["X-API-Key"]}
+{"question": "What happens when the answer is not in the documents?", "expected_source": "sample_handbook.md", "expected_keywords": ["don't know"]}
+{"question": "Which vector database stores the embeddings?", "expected_source": "sample_handbook.md", "expected_keywords": ["Chroma"]}
